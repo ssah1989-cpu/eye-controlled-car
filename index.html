@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101827">
+<title>ESP32 Eye Controlled Car</title>
+
+<!-- MediaPipe Face Mesh -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 14px; background: #101827; color: white;
+  font-family: Arial, sans-serif; text-align: center;
+}
+h2 { color: #56d6ff; margin: 8px 0 14px; }
+.panel {
+  background: #243247; padding: 15px; margin: 12px auto;
+  border-radius: 14px; max-width: 480px;
+}
+button {
+  padding: 13px 16px; margin: 5px; border: 0; border-radius: 9px;
+  font-size: 15px; font-weight: bold; cursor: pointer;
+}
+button:disabled { opacity: .55; cursor: wait; }
+.connect { background: #24c78a; color: #071b16; }
+.calibrate { background: #ffc857; color: #211800; }
+.stop { background: #ff4040; color: white; }
+video {
+  width: 100%; max-width: 420px; min-height: 220px;
+  background: #090e17; border-radius: 12px;
+  transform: scaleX(-1); object-fit: cover;
+}
+#direction { font-size: 27px; color: #56d6ff; font-weight: bold; }
+#dotArea {
+  width: min(260px, 90%); height: 180px; margin: 15px auto;
+  background: #33445c; border-radius: 12px; position: relative;
+}
+#dot {
+  width: 18px; height: 18px; border-radius: 50%; background: #ffcf36;
+  position: absolute; left: calc(50% - 9px); top: calc(50% - 9px);
+  box-shadow: 0 0 12px #ffcf36;
+}
+.status { color: #24c78a; font-weight: bold; overflow-wrap: anywhere; }
+.small { color: #b8c5d8; font-size: 13px; line-height: 1.5; }
+.note {
+  color: #ffe09a; background: #3a3425; padding: 10px;
+  border-radius: 8px; font-size: 13px; line-height: 1.45;
+}
+</style>
+</head>
+
+<body>
+<h2>Eye Controlled Smart Car</h2>
+
+<div class="panel">
+  <h3>ESP32 BLE Connection</h3>
+  <button class="connect" id="bleButton" onclick="connectBLE()">CONNECT ESP32</button>
+  <button class="stop" onclick="emergencyStop('MANUAL EMERGENCY STOP')">EMERGENCY STOP</button>
+  <p id="bleStatus" class="status">Disconnected</p>
+</div>
+
+<div class="panel">
+  <h3>Live Eye Camera</h3>
+  <video id="video" autoplay playsinline muted></video>
+  <p id="cameraStatus" class="status">Camera is OFF</p>
+  <button class="connect" id="cameraButton" onclick="startCamera()">START CAMERA</button>
+  <button class="calibrate" id="calibrateButton" onclick="calibrateEye()">CALIBRATE / RESUME</button>
+  <p class="small">Camera permission allow karein. Camera start karne ke baad seedha dekhein aur CALIBRATE / RESUME dabayein.</p>
+  <p class="note">Camera access ke liye webpage HTTPS par kholna zaroori hai (GitHub Pages / HTTPS hosting). Android Chrome mein site permission mein Camera = Allow rakhein.</p>
+</div>
+
+<div class="panel">
+  <h3>Eye Position Tracking</h3>
+  <div id="dotArea"><div id="dot"></div></div>
+  <p>Eye Direction</p>
+  <div id="direction">WAITING</div>
+  <p id="command">Motor: STOP</p>
+  <p id="blinkStatus" class="small">Blink: Not detected</p>
+  <p class="small">UP = Forward | DOWN = Backward | LEFT = Left | RIGHT = Right<br>Both eyes blink = Emergency Stop (resume with CALIBRATE / RESUME)</p>
+</div>
+
+<script>
+"use strict";
+
+// BLE SETTINGS - ESP32 code ke UUID/name ke same
+const SERVICE_UUID = "12345678-1234-1234-1234-123456789001";
+const CHARACTERISTIC_UUID = "12345678-1234-1234-1234-123456789002";
+const DEVICE_NAME = "ESP32_EYE_WHEELCHAIR";
+
+let bleDevice = null;
+let characteristic = null;
+let cameraStream = null;
+let faceMesh = null;
+
+let calibrated = false;
+let centerX = 0.5, centerY = 0.5;
+let currentX = 0.5, currentY = 0.5;
+let lastFaceTime = 0;
+let lastSendTime = 0;
+let requestedCommand = "S";
+let sendQueue = Promise.resolve();
+
+let cameraRunning = false;
+let processing = false;
+let safetyStopped = true;
+let blinkStopLatched = false;
+let bothEyesClosed = false;
+let closedSince = 0;
+let lastBlinkTime = 0;
+let lastFaceSeenForUI = 0;
+
+const video = document.getElementById("video");
+const cameraStatus = document.getElementById("cameraStatus");
+const bleStatus = document.getElementById("bleStatus");
+const directionText = document.getElementById("direction");
+const commandText = document.getElementById("command");
+const blinkStatus = document.getElementById("blinkStatus");
+
+function setStatus(id, message) {
+  document.getElementById(id).innerText = message;
+}
+
+// ---------------- BLE ----------------
+async function connectBLE() {
+  if (!navigator.bluetooth) {
+    bleStatus.innerText = "BLE not supported. Android Chrome / HTTPS use karein.";
+    return;
+  }
+
+  try {
+    document.getElementById("bleButton").disabled = true;
+    bleStatus.innerText = "ESP32 select karein...";
+    bleDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ name: DEVICE_NAME }],
+      optionalServices: [SERVICE_UUID]
+    });
+
+    bleDevice.addEventListener("gattserverdisconnected", () => {
+      characteristic = null;
+      safetyStopped = true;
+      stopMotorsLocal();
+      bleStatus.innerText = "BLE DISCONNECTED - MOTOR STOP";
+    });
+
+    bleStatus.innerText = "Connecting...";
+    const server = await bleDevice.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+    bleStatus.innerText = "ESP32 CONNECTED";
+    await sendCommand("S");
+  } catch (error) {
+    bleStatus.innerText = "BLE Error: " + error.message;
+  } finally {
+    document.getElementById("bleButton").disabled = false;
+  }
+}
+
+function sendCommand(command) {
+  requestedCommand = command;
+  commandText.innerText = "Motor: " + (command === "S" ? "STOP" : command);
+  if (!characteristic) return;
+
+  sendQueue = sendQueue.then(async () => {
+    if (!characteristic) return;
+    const data = new TextEncoder().encode(command);
+    if (characteristic.writeValueWithResponse) {
+      await characteristic.writeValueWithResponse(data);
+    } else {
+      await characteristic.writeValue(data);
+    }
+  }).catch(error => {
+    safetyStopped = true;
+    stopMotorsLocal();
+    bleStatus.innerText = "BLE WRITE ERROR: " + error.message;
+  });
+}
+
+function stopMotorsLocal() {
+  requestedCommand = "S";
+  commandText.innerText = "Motor: STOP";
+}
+
+function emergencyStop(reason = "STOP") {
+  safetyStopped = true;
+  stopMotorsLocal();
+  directionText.innerText = reason;
+  if (characteristic) sendCommand("S");
+}
+
+// ---------------- CAMERA ----------------
+async function startCamera() {
+  const button = document.getElementById("cameraButton");
+
+  if (cameraRunning) {
+    cameraStatus.innerText = "CAMERA ALREADY RUNNING";
+    return;
+  }
+
+  if (!window.isSecureContext) {
+    cameraStatus.innerText = "HTTPS REQUIRED: webpage ko HTTPS hosting par kholein.";
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    cameraStatus.innerText = "Camera API unavailable. Updated Chrome aur HTTPS use karein.";
+    return;
+  }
+
+  if (typeof FaceMesh === "undefined") {
+    cameraStatus.innerText = "FaceMesh load nahi hua. Internet connection check karein aur page reload karein.";
+    return;
+  }
+
+  button.disabled = true;
+  cameraStatus.innerText = "Camera permission ka wait ho raha hai...";
+
+  try {
+    // Pehle front camera ki preferred settings try hoti hain.
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: { ideal: "user" },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 24, max: 30 }
+        }
+      });
+    } catch (firstError) {
+      // Kuch phones ideal constraints par error dete hain; simple fallback.
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: true
+      });
+    }
+
+    video.srcObject = cameraStream;
+
+    // Mobile browser mein video metadata/playback ready hone ka wait.
+    await new Promise((resolve, reject) => {
+      if (video.readyState >= 2) return resolve();
+      video.onloadedmetadata = () => resolve();
+      video.onerror = () => reject(new Error("Video preview load nahi hua."));
+      setTimeout(() => reject(new Error("Camera start timeout. Page reload karke dobara try karein.")), 12000);
+    });
+
+    await video.play();
+
+    faceMesh = new FaceMesh({
+      locateFile: file =>
+        "https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/" + file
+    });
+
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+
+    faceMesh.onResults(onResults);
+
+    cameraRunning = true;
+    calibrated = false;
+    safetyStopped = true;
+    blinkStopLatched = false;
+    lastFaceTime = 0;
+
+    cameraStatus.innerText = "CAMERA ON - FACE DETECT KAREIN, PHIR CALIBRATE KAREIN";
+    directionText.innerText = "LOOK STRAIGHT";
+    emergencyStop("WAITING FOR CALIBRATION");
+    processCamera();
+  } catch (error) {
+    stopCameraTracks();
+    cameraStatus.innerText = "Camera Error: " + error.message;
+    emergencyStop("CAMERA ERROR - STOP");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function stopCameraTracks() {
+  cameraRunning = false;
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(track => track.stop());
+    cameraStream = null;
+  }
+  video.srcObject = null;
+}
+
+async function processCamera() {
+  if (!cameraRunning || !faceMesh) return;
+
+  if (!processing && video.readyState >= 2) {
+    processing = true;
+    try {
+      await faceMesh.send({ image: video });
+    } catch (error) {
+      emergencyStop("FACE TRACKING ERROR - STOP");
+    } finally {
+      processing = false;
+    }
+  }
+
+  if (cameraRunning) requestAnimationFrame(processCamera);
+}
+
+// ---------------- CALIBRATION ----------------
+function calibrateEye() {
+  if (!cameraRunning) {
+    alert("Pehle START CAMERA dabayein.");
+    return;
+  }
+
+  if (!lastFaceTime || Date.now() - lastFaceTime > 700) {
+    alert("Camera mein apna face seedha rakhein. Face detect hone ke baad dobara dabayein.");
+    return;
+  }
+
+  centerX = currentX;
+  centerY = currentY;
+  calibrated = true;
+  safetyStopped = false;
+  blinkStopLatched = false;
+  bothEyesClosed = false;
+  closedSince = 0;
+
+  sendCommand("S");
+  directionText.innerText = "CENTER - READY";
+  cameraStatus.innerText = "CENTER CALIBRATED - READY";
+  blinkStatus.innerText = "Blink: Ready";
+}
+
+// ---------------- EYE HELPERS ----------------
+function irisCenter(points, indices) {
+  let x = 0, y = 0;
+  indices.forEach(index => { x += points[index].x; y += points[index].y; });
+  return { x: x / indices.length, y: y / indices.length };
+}
+
+function eyeAspectRatio(points, a, b, c, d, e, f) {
+  const dist = (p1, p2) => Math.hypot(p1.x - p2.x, p1.y - p2.y);
+  const vertical1 = dist(points[b], points[e]);
+  const vertical2 = dist(points[c], points[f]);
+  const horizontal = dist(points[a], points[d]);
+  return (vertical1 + vertical2) / (2 * horizontal);
+}
+
+function checkBlink(points) {
+  // Eye aspect ratio: low value means eyelid is closed.
+  const leftEAR = eyeAspectRatio(points, 33, 159, 158, 133, 145, 153);
+  const rightEAR = eyeAspectRatio(points, 362, 386, 385, 263, 374, 380);
+
+  const closed = leftEAR < 0.19 && rightEAR < 0.19;
+  const now = Date.now();
+
+  if (closed) {
+    if (!bothEyesClosed) {
+      bothEyesClosed = true;
+      closedSince = now;
+    }
+  } else if (bothEyesClosed) {
+    const duration = now - closedSince;
+    bothEyesClosed = false;
+    if (duration >= 70 && duration < 900 && now - lastBlinkTime > 900) {
+      lastBlinkTime = now;
+      blinkStopLatched = true;
+      emergencyStop("BLINK STOP - PRESS CALIBRATE / RESUME");
+      blinkStatus.innerText = "Blink: DETECTED - CAR STOPPED";
+      cameraStatus.innerText = "BLINK STOP - RESUME BUTTON DABAYEIN";
+    }
+  }
+}
+
+// ---------------- FACE / EYE TRACKING ----------------
+function onResults(results) {
+  if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
+    directionText.innerText = "FACE NOT DETECTED";
+    if (!safetyStopped) emergencyStop("FACE LOST - STOP");
+    return;
+  }
+
+  const p = results.multiFaceLandmarks[0];
+
+  const left = irisCenter(p, [468, 469, 470, 471, 472]);
+  const right = irisCenter(p, [473, 474, 475, 476, 477]);
+
+  const leftWidth = p[133].x - p[33].x;
+  const rightWidth = p[263].x - p[362].x;
+  if (Math.abs(leftWidth) < 0.0001 || Math.abs(rightWidth) < 0.0001) return;
+
+  const leftX = (left.x - p[33].x) / leftWidth;
+  const rightX = (right.x - p[362].x) / rightWidth;
+  const x = (leftX + rightX) / 2;
+
+  const leftHeight = p[145].y - p[159].y;
+  const rightHeight = p[374].y - p[386].y;
+  if (Math.abs(leftHeight) < 0.0001 || Math.abs(rightHeight) < 0.0001) return;
+
+  const leftY = (left.y - p[159].y) / leftHeight;
+  const rightY = (right.y - p[386].y) / rightHeight;
+  const y = (leftY + rightY) / 2;
+
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  currentX = x;
+  currentY = y;
+  lastFaceTime = Date.now();
+
+  const dot = document.getElementById("dot");
+  dot.style.left = Math.max(0, Math.min(242, x * 260 - 9)) + "px";
+  dot.style.top = Math.max(0, Math.min(162, y * 180 - 9)) + "px";
+
+  checkBlink(p);
+
+  if (!calibrated) {
+    directionText.innerText = "LOOK STRAIGHT & CALIBRATE";
+    return;
+  }
+
+  if (blinkStopLatched || safetyStopped) return;
+
+  const dx = x - centerX;
+  const dy = y - centerY;
+  const threshold = 0.13;
+
+  let direction = "CENTER";
+  let command = "S";
+
+  if (Math.abs(dx) > threshold || Math.abs(dy) > threshold) {
+    if (Math.abs(dx) > Math.abs(dy)) {
+      if (dx < -threshold) { direction = "LEFT"; command = "L"; }
+      else { direction = "RIGHT"; command = "R"; }
+    } else {
+      if (dy < -threshold) { direction = "UP"; command = "F"; }
+      else { direction = "DOWN"; command = "B"; }
+    }
+  }
+
+  directionText.innerText = direction;
+
+  if (command !== requestedCommand || Date.now() - lastSendTime > 250) {
+    lastSendTime = Date.now();
+    sendCommand(command);
+  }
+}
+
+// ---------------- SAFETY WATCHDOG ----------------
+setInterval(() => {
+  if (!cameraRunning) return;
+
+  if (!lastFaceTime || Date.now() - lastFaceTime > 700) {
+    if (!safetyStopped) emergencyStop("TRACKING LOST - STOP");
+    directionText.innerText = "TRACKING LOST - STOP";
+  }
+}, 150);
+
+// ---------------- PAGE SAFETY ----------------
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    emergencyStop("PAGE HIDDEN - STOP");
+    stopCameraTracks();
+    cameraStatus.innerText = "CAMERA STOPPED";
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  emergencyStop("PAGE CLOSED - STOP");
+  stopCameraTracks();
+});
+</script>
+</body>
+</html>
